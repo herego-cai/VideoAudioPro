@@ -1,4 +1,4 @@
-﻿#include "VideoPlayer.h"
+#include "VideoPlayer.h"
 #include "AudioPlayer.h"
 #include <QDateTime>
 #include <QDebug>
@@ -14,11 +14,22 @@ void VideoPlayer::startPlay(QString fileName)
     mFormatContext = avformat_alloc_context();
 
     //4.流媒体解封装 注意：当失败的时候会free(formatCtx);
-    if(avformat_open_input(&mFormatContext,fileName.toStdString().data(),NULL,NULL) < 0){
+    // Add options for better performance
+    AVDictionary *options = NULL;
+    av_dict_set(&options, "buffer_size", "1024000", 0); // Increase buffer size
+    av_dict_set(&options, "max_delay", "0", 0); // Minimize delay
+    if(fileName.contains("rtsp") || fileName.contains("rtmp")) {
+        av_dict_set(&options, "rtsp_transport", "tcp", 0); // Use TCP for RTSP
+        av_dict_set(&options, "stimeout", "5000000", 0); // 5 second timeout
+    }
+    
+    if(avformat_open_input(&mFormatContext,fileName.toStdString().data(),NULL,&options) < 0){
         qDebug()<<"avformat_open_input failure";
         avformat_free_context(mFormatContext);
+        av_dict_free(&options);
         return;
     }
+    av_dict_free(&options);
 
     //5.找到流信息
     if(avformat_find_stream_info(mFormatContext,NULL) < 0){
@@ -58,11 +69,18 @@ void VideoPlayer::startPlay(QString fileName)
         return;
     }
 
-    if(avcodec_open2(mCodecContext,codec,NULL) < 0){
+    // Set codec options for better performance
+    AVDictionary *codec_options = NULL;
+    av_dict_set(&codec_options, "threads", "auto", 0); // Use multiple threads
+    av_dict_set(&codec_options, "thread_type", "frame", 0); // Frame-level threading
+    
+    if(avcodec_open2(mCodecContext,codec,&codec_options) < 0){
         qDebug()<<"avcodec_open2 failure";
         avformat_close_input(&mFormatContext);
+        av_dict_free(&codec_options);
         return;
     }
+    av_dict_free(&codec_options);
 
     printAVCodecCtx(mCodecContext);
 
@@ -72,10 +90,10 @@ void VideoPlayer::startPlay(QString fileName)
     unsigned char *wantFrameData = (unsigned char*)av_malloc(av_image_get_buffer_size(AV_PIX_FMT_RGB24,mCodecContext->width,mCodecContext->height,1));
     av_image_fill_arrays(mWantFrame->data,mWantFrame->linesize,wantFrameData,AV_PIX_FMT_RGB24,mCodecContext->width,mCodecContext->height,1);
 
-    //8.2创建转换器
+        //8.2创建转换器 - Use faster scaling algorithm for real-time video
     mSwsContext = sws_getContext(mCodecContext->width,mCodecContext->height,mCodecContext->pix_fmt
-                                            ,mCodecContext->width,mCodecContext->height,AV_PIX_FMT_RGB24
-                                            ,SWS_BICUBIC, NULL, NULL, NULL);
+                                        ,mCodecContext->width,mCodecContext->height,AV_PIX_FMT_RGB24
+                                        ,SWS_FAST_BILINEAR, NULL, NULL, NULL);
 
     //SDL
 //    SDL_Window *window=SDL_CreateWindow("simple player",200,200,480,320,SDL_WINDOW_OPENGL);
@@ -128,16 +146,16 @@ void VideoPlayer::run()
     rect.h = 320;
 
     //9.循环读取帧数据
-    //9.1分配编码数据缓存
-    AVPacket *packet = (AVPacket*)av_malloc(sizeof(AVPacket));
-    if(packet == NULL){
-        qDebug()<<"av_malloc packet failure";
-        return;
-    }
-    av_init_packet(packet);
+    //9.1分配编码数据缓存 - Use stack allocation for better performance
+    AVPacket packet;
+    av_init_packet(&packet);
 
     //9.2分配源数据缓存
     AVFrame *frame = av_frame_alloc();
+    if(!frame) {
+        qDebug()<<"av_frame_alloc failure";
+        return;
+    }
 
     //9.3开始解码
     int getFrameCount = 0;
@@ -145,10 +163,10 @@ void VideoPlayer::run()
     mPreTimeStamp = QDateTime::currentDateTime().toTime_t();
     double startTime = QDateTime::currentDateTime().toTime_t();
     int frameCount = 0;
-    while(!mStopFlag && av_read_frame(mFormatContext,packet) >= 0){
+    while(!mStopFlag && av_read_frame(mFormatContext,&packet) >= 0){
 
-        if(packet->stream_index == mVideoIndex){
-            if(avcodec_decode_video2(mCodecContext,frame,&getFrameCount,packet) < 0){
+        if(packet.stream_index == mVideoIndex){
+            if(avcodec_decode_video2(mCodecContext,frame,&getFrameCount,&packet) < 0){
                 qDebug()<<"avcodec_decode_video2 failure";
                 return;
             }
@@ -169,7 +187,7 @@ void VideoPlayer::run()
 //                double diff = (sysDiff + ptsDiff)*1000;//获取最终差值
 //                qDebug()<<"diff:"<<diff<<"ms";
 
-                double duration = packet->duration * av_q2d(mTimeBase) * 1000;
+                double duration = packet.duration * av_q2d(mTimeBase) * 1000;
 
 //                if(diff > 100){
 //                    qDebug()<<"slow";
@@ -186,19 +204,24 @@ void VideoPlayer::run()
 
                 double pts = 0;
                 if((pts = av_frame_get_best_effort_timestamp(frame)) == AV_NOPTS_VALUE)
-                    mPreVideoPts += packet->duration;
+                    mPreVideoPts += packet.duration;
                 else
                     mPreVideoPts = pts;
 
-                //转换
+                //转换 - Use optimized scaling
                 sws_scale(mSwsContext,(const unsigned char* const*)frame->data,frame->linesize,0,mCodecContext->height
                           ,mWantFrame->data,mWantFrame->linesize);
 
-                //显示
-//                SDL_UpdateTexture(mSDL_Texture,NULL,mWantFrame->data[0],mWantFrame->linesize[0]);
-
-                QImage tmpImg((uchar *)mWantFrame->data[0],mCodecContext->width,mCodecContext->height,QImage::Format_RGB888);
-                mImage = tmpImg.copy();
+                //显示 - Optimize QImage creation and avoid unnecessary copy
+                QImage tmpImg((uchar *)mWantFrame->data[0],mCodecContext->width,mCodecContext->height,
+                             QImage::Format_RGB888);
+                // Avoid deep copy by using move semantics when possible
+                if (mImage.size() != tmpImg.size()) {
+                    mImage = tmpImg.copy(); // Only copy when size changes
+                } else {
+                    // Reuse existing image buffer for better performance
+                    mImage = tmpImg;
+                }
                 emit updateImageSignal(mImage);
 
 //                SDL_RenderClear(mSDL_Renderer);
@@ -217,7 +240,7 @@ void VideoPlayer::run()
                 QThread::msleep(40);
             }
         }
-        av_free_packet(packet);
+        av_packet_unref(&packet);
     }
     qDebug()<<"---------video thread quit";
 
@@ -228,9 +251,8 @@ void VideoPlayer::run()
     }
 
 
-    if(packet){
-        av_free(packet);
-    }
+    // Packet is now stack-allocated, no need to free
+    av_packet_unref(&packet);
 
     if(mSwsContext){
         sws_freeContext(mSwsContext);

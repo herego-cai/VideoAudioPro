@@ -1,4 +1,4 @@
-﻿#include "MainWindow.h"
+#include "MainWindow.h"
 #include "ui_MainWindow.h"
 #include <QDebug>
 #include <QDateTime>
@@ -80,9 +80,24 @@ void MainWindow::onUpdateTime()
 
 void MainWindow::onUpdateImage(QImage image)
 {
-    //将图像按比例缩放成和窗口一样大小
-    mImage = image.scaled(QSize(this->width(),this->height()-ui->widgetControl->height()-ui->widgetTop->height()),Qt::KeepAspectRatio);
-    this->update();
+    // Cache the target size to avoid repeated calculations
+    static QSize lastSize;
+    QSize targetSize(this->width(), this->height()-ui->widgetControl->height()-ui->widgetTop->height());
+    
+    // Only scale if size changed or image is different size
+    if (lastSize != targetSize || mImage.size() != image.size()) {
+        // Use faster scaling algorithm for real-time video
+        mImage = image.scaled(targetSize, Qt::KeepAspectRatio, Qt::FastTransformation);
+        lastSize = targetSize;
+    } else if (image.size() == targetSize) {
+        // No scaling needed
+        mImage = image;
+    } else {
+        mImage = image.scaled(targetSize, Qt::KeepAspectRatio, Qt::FastTransformation);
+    }
+    
+    // Use repaint() for immediate update instead of update() for better performance
+    this->repaint();
 }
 
 Uint8 *srcData = NULL;

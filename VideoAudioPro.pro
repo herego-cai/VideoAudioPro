@@ -8,8 +8,16 @@ QT       += core gui
 
 greaterThan(QT_MAJOR_VERSION, 4): QT += widgets
 
-#QMAKE_CFLAGS_RELEASE += -MD
-#QMAKE_CXXFLAGS_RELEASE += -MD
+# Performance optimizations
+CONFIG += release optimize_full
+QMAKE_CXXFLAGS_RELEASE += -O3 -march=native -mtune=native -ffast-math -DNDEBUG
+QMAKE_CFLAGS_RELEASE += -O3 -march=native -mtune=native -ffast-math -DNDEBUG
+
+# Link-time optimization
+CONFIG += ltcg
+
+# Disable debug symbols in release
+CONFIG(release, debug|release):DEFINES += QT_NO_DEBUG_OUTPUT
 
 
 INCLUDEPATH += $$PWD\include\ffmpeg

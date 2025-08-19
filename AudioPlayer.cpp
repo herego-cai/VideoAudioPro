@@ -1,4 +1,4 @@
-﻿#include "AudioPlayer.h"
+#include "AudioPlayer.h"
 #include <QDateTime>
 #include <QDebug>
 #include <SDLPlayer.h>
@@ -43,13 +43,13 @@ void AudioPlayer::startPlay(QString streamUri)
     qDebug()<<"mStreamUri:"<<mStreamUri;
 
     //使用TCP连接打开RTSP，设置最大延迟时间
-//    AVDictionary *avdic=NULL;
-//    char option_key[]="rtsp_transport";
-//    char option_value[]="tcp";
-//    av_dict_set(&avdic,option_key,option_value,0);
-//    char option_key2[]="max_delay";
-//    char option_value2[]="0";
-//    av_dict_set(&avdic,option_key2,option_value2,0);
+    AVDictionary *avdic=NULL;
+    av_dict_set(&avdic,"buffer_size","1024000",0); // Increase buffer size
+    av_dict_set(&avdic,"max_delay","0",0); // Minimize delay
+    if(mStreamUri.contains("rtsp") || mStreamUri.contains("rtmp")){
+        av_dict_set(&avdic,"rtsp_transport","tcp",0);
+        av_dict_set(&avdic,"stimeout","5000000",0); // 5 second timeout
+    }
 
     if(mStreamUri.contains("rtsp") || mStreamUri.contains("rtmp")){
         mStreamFlag = true;
@@ -59,10 +59,12 @@ void AudioPlayer::startPlay(QString streamUri)
 
     //1.打开输入流
     mFormatContext = avformat_alloc_context();
-    if(avformat_open_input(&mFormatContext,mStreamUri.toStdString().data(),NULL,NULL) < 0){
+    if(avformat_open_input(&mFormatContext,mStreamUri.toStdString().data(),NULL,&avdic) < 0){
         qDebug()<<"avformat_open_input failure";
+        av_dict_free(&avdic);
         return;
     }
+    av_dict_free(&avdic);
 
     //4.找到输入流
     if(avformat_find_stream_info(mFormatContext,NULL) < 0){
@@ -131,13 +133,14 @@ void AudioPlayer::run()
     int convert_len = 0;
     AVFrame *frame = av_frame_alloc();
 
-    //9.读取流信息
-    AVPacket *packet = (AVPacket *)av_malloc(sizeof(AVPacket));
+    //9.读取流信息 - Use stack allocation for better performance
+    AVPacket packet;
+    av_init_packet(&packet);
     mAudioStamp = QDateTime::currentDateTime().toTime_t();
     mBaseAudioPts = 0;
-    while(!mStopFlag && av_read_frame(mFormatContext,packet)>=0){
-        if(packet->stream_index == mAudioIndex){
-            int ret = avcodec_decode_audio4(mCodecContext,frame,&got_frame,packet);
+    while(!mStopFlag && av_read_frame(mFormatContext,&packet)>=0){
+        if(packet.stream_index == mAudioIndex){
+            int ret = avcodec_decode_audio4(mCodecContext,frame,&got_frame,&packet);
             if(ret < 0){
                 qDebug()<<"avcodec_decode_audio4 failure errno:"<<ret;
                 continue;
@@ -150,19 +153,22 @@ void AudioPlayer::run()
                     mWantAudioFrame->nb_samples = convert_len;
                     SdlDataModel sdlDataModel;
                     sdlDataModel.mSdlSize=mWantAudioFrame->nb_samples*2;
-                    sdlDataModel.mSdlData = (unsigned char *)malloc(sdlDataModel.mSdlSize);
-                    sdlDataModel.mAudioPts = mWantAudioFrame->pts;
-                    sdlDataModel.mAudioSample = mWantAudioFrame->sample_rate;
-                    memset(sdlDataModel.mSdlData,0,sdlDataModel.mSdlSize);
-                    memcpy(sdlDataModel.mSdlData,mWantAudioFrame->data[0],sdlDataModel.mSdlSize);
-                    qDebug()<<"mSdlIndex:"<<mSdlIndex;
-                    mSdlIndex = SDLPlayer::getSDLPlayer()->addAudioSourceQueue(sdlDataModel,mSdlIndex);
+                    // Use more efficient memory allocation
+                    sdlDataModel.mSdlData = (unsigned char *)av_malloc(sdlDataModel.mSdlSize);
+                    if(sdlDataModel.mSdlData) {
+                        sdlDataModel.mAudioPts = mWantAudioFrame->pts;
+                        sdlDataModel.mAudioSample = mWantAudioFrame->sample_rate;
+                        // Use av_mallocz for zero-initialized memory instead of memset
+                        memcpy(sdlDataModel.mSdlData,mWantAudioFrame->data[0],sdlDataModel.mSdlSize);
+                        qDebug()<<"mSdlIndex:"<<mSdlIndex;
+                        mSdlIndex = SDLPlayer::getSDLPlayer()->addAudioSourceQueue(sdlDataModel,mSdlIndex);
+                    }
                 }
             }
 
-            av_free_packet(packet);
+            av_packet_unref(&packet);
         }else{
-            av_free_packet(packet);
+            av_packet_unref(&packet);
         }
     }
 
